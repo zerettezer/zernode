@@ -150,6 +150,22 @@ class TestEncryptDecrypt:
         with pytest.raises(EncryptionError):
             self.cipher.decrypt(trunc)
 
+    def test_string_aad_is_supported(self):
+        enc = self.cipher.encrypt("payload", aad="header")
+        assert self.cipher.decrypt(enc, aad="header") == "payload"
+        with pytest.raises(EncryptionError):
+            self.cipher.decrypt(enc, aad="wrong")
+
+    def test_encryption_failure_is_wrapped(self):
+        class _Broken:
+            def encrypt(self, *args):
+                raise RuntimeError("boom")
+
+        cipher = AESCipher(derive_key("broken")[0])
+        cipher._aesgcm = _Broken()
+        with pytest.raises(EncryptionError, match="Encryption failed"):
+            cipher.encrypt("x")
+
 
 # ---------------------------------------------------------------------------
 # cipher_from_passphrase factory

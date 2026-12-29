@@ -123,7 +123,9 @@ def build_hmac_worker() -> ZerWorker:
     token  = hmac_validator.generate(worker_id="worker-hmac")
     worker = ZerWorker(
         url=f"ws://127.0.0.1:{PORT}", worker_id="worker-hmac",
-        secret=SECRET, token=token, token_type=TokenType.HMAC, reconnect=False,
+        secret=SECRET, token=token, token_type=TokenType.HMAC,
+        token_provider=lambda: hmac_validator.generate(worker_id="worker-hmac"),
+        reconnect=False,
     )
     _add_ping_handler(worker, "worker-hmac")
     return worker

@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=42"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "zernode"
+version = "0.1.0"
+description = "Encrypted WebSocket server-worker framework"
+requires-python = ">=3.10"
+dependencies = [
+    "websockets>=11.0",
+    "cryptography>=41.0",
+    "PyJWT>=2.8",
+    "aiohttp>=3.9",
+    "uvloop>=0.19; sys_platform != 'win32'",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["zernode*"]
+

@@ -102,10 +102,14 @@ class ZerServer:
     port : int
         Bind port (default 9000).
     secret : str
-        AES-256 passphrase used to encrypt all messages.
+        AES-256 passphrase used to encrypt all messages. Required.
+    auth_secret : str | None
+        Signing secret for the default JWT/HMAC validators. Give it a value
+        different from *secret* so workers that know the encryption
+        passphrase cannot mint tokens. Falls back to *secret* when omitted.
     auth_manager : AuthManager | None
         Pre-configured auth manager.  If None, a default one with JWT
-        (using *secret* as the signing key) is created automatically.
+        (using *auth_secret* as the signing key) is created automatically.
     balancer : LoadBalancer | None
         Pre-configured balancer (default: ROUND_ROBIN).
     reputation : ReputationManager | None
@@ -124,7 +128,8 @@ class ZerServer:
         self,
         host: str = "0.0.0.0",
         port: int = 9000,
-        secret: str = "zernode-default-secret-CHANGE-ME",
+        secret: str | None = None,
+        auth_secret: str | None = None,
         auth_manager: AuthManager | None = None,
         balancer: LoadBalancer | None = None,
         reputation: ReputationManager | None = None,
@@ -153,9 +158,15 @@ class ZerServer:
             kernel load-balances connections between them.
             Linux only (uses ``os.fork()`` before the event loop starts).
         """
+        if not isinstance(secret, str) or not secret:
+            raise ValueError("ZerServer requires a non-empty secret.")
+        if secret == "zernode-default-secret-CHANGE-ME":
+            raise ValueError("Refusing to use the built-in placeholder secret.")
+
         self.host               = host
         self.port               = port
         self._secret            = secret
+        self._auth_secret       = auth_secret or secret
         self.task_timeout       = task_timeout
         self.require_stress_pass = require_stress_pass
         self._token_type        = token_type
@@ -186,7 +197,8 @@ class ZerServer:
 
         # Internal state
         self._workers:  dict[str, _WorkerHandle] = {}   # id → handle
-        self._pending:  dict[str, asyncio.Future] = {}  # task_id → future
+        # task_id -> (future, worker_id that owns the task)
+        self._pending:  dict[str, tuple[asyncio.Future, str]] = {}
         self._handlers: dict[str, Callable]       = {}  # route → coroutine
 
         # Server-token cache: re-use the same JWT until it's about to expire
@@ -271,17 +283,16 @@ class ZerServer:
         )
         msg.id = task_id
 
-        future: asyncio.Future = asyncio.get_event_loop().create_future()
-        self._pending[task_id] = future
+        future: asyncio.Future = asyncio.get_running_loop().create_future()
+        self._pending[task_id] = (future, worker_id)
 
         self.reputation.record_task_start(worker_id)
         handle.active_tasks += 1
 
-        frame = self._encode(msg, token=self._make_server_token())
-        await handle.send_frame(frame)
-
         t0 = time.monotonic()
         try:
+            frame = self._encode(msg, token=self._make_server_token())
+            await handle.send_frame(frame)
             result = await asyncio.wait_for(future, timeout=timeout or self.task_timeout)
             lat = time.monotonic() - t0
             handle.active_tasks = max(0, handle.active_tasks - 1)
@@ -297,6 +308,8 @@ class ZerServer:
             handle.active_tasks = max(0, handle.active_tasks - 1)
             self.reputation.record_failure(worker_id)
             self._pending.pop(task_id, None)
+            if not future.done():
+                future.cancel()
             raise
 
     # ── server lifecycle ───────────────────────────────────────────────────
@@ -448,19 +461,24 @@ class ZerServer:
 
     async def _connection_handler(self, ws: ServerConnection) -> None:
         worker_id: str | None = None
+        handle: _WorkerHandle | None = None
         try:
             worker_id = await self._handshake(ws)
             if worker_id is None:
                 return
 
-            handle = _WorkerHandle(worker_id, ws)
-            self._workers[worker_id] = handle
+            handle = self._workers.get(worker_id)
+            if handle is None or handle.ws is not ws:
+                worker_id = None
+                handle = None
+                return
 
             # stress test
             passed = await self._run_stress_test(worker_id, handle)
             if not passed and self.require_stress_pass:
                 await ws.close()
-                del self._workers[worker_id]
+                if self._workers.get(worker_id) is handle:
+                    self._workers.pop(worker_id, None)
                 return
 
             self.reputation.set_status(worker_id, WorkerStatus.ACTIVE)
@@ -474,7 +492,7 @@ class ZerServer:
             logger.exception("Unexpected error for worker '%s': %s", worker_id, exc)
         finally:
             if worker_id:
-                self._on_worker_disconnect(worker_id)
+                self._on_worker_disconnect(worker_id, handle)
 
     # ── auth handshake ─────────────────────────────────────────────────────
 
@@ -490,18 +508,39 @@ class ZerServer:
             await ws.close()
             return None
 
+        reserved_handle: _WorkerHandle | None = None
+        reserved_wid: str | None = None
         try:
             frame = Frame.from_json(raw)
             if frame.type != MessageType.AUTH.value:
                 raise ProtocolError(f"Expected AUTH, got {frame.type!r}")
 
-            # validate token
+            # validate token and derive identity only from signed claims
             claims = self.auth.validate(frame.token)
-            worker_id = claims.get("worker_id") or claims.get("sub") or frame.id
+            token_wid = claims.get("worker_id") or claims.get("sub")
+            if (
+                not isinstance(token_wid, str)
+                or not token_wid
+                or token_wid == "__server__"
+            ):
+                raise AuthenticationError("Token does not identify a worker.")
 
-            # decrypt body
-            body  = json.loads(self._cipher.decrypt(frame.enc))
-            wid   = body.get("worker_id") or worker_id
+            # decrypt authenticated body
+            body = json.loads(self._cipher.decrypt(frame.enc, aad=frame.aad()))
+            if not isinstance(body, dict):
+                raise ProtocolError("AUTH body must be a JSON object.")
+            body_wid = body.get("worker_id")
+            if body_wid is not None and body_wid != token_wid:
+                raise AuthenticationError("Worker ID does not match token.")
+            wid = token_wid
+
+            if wid in self._workers:
+                raise AuthenticationError("Worker ID is already connected.")
+
+            # Reserve identity atomically before awaiting the send.
+            reserved_handle = _WorkerHandle(wid, ws)
+            reserved_wid = wid
+            self._workers[wid] = reserved_handle
 
             # register in reputation
             self.reputation.register(wid)
@@ -514,8 +553,9 @@ class ZerServer:
             return wid
 
         except AuthenticationError as exc:
+            self._release_reservation(reserved_wid, reserved_handle)
             logger.warning("Auth failed: %s", exc)
-            fail_msg = make_message(MessageType.AUTH_FAIL, {"reason": str(exc)})
+            fail_msg = make_message(MessageType.AUTH_FAIL, {"reason": "Authentication failed."})
             try:
                 await ws.send(self._encode(fail_msg, token="").to_json())
             except Exception:
@@ -524,9 +564,21 @@ class ZerServer:
             return None
 
         except Exception as exc:
+            self._release_reservation(reserved_wid, reserved_handle)
             logger.exception("Handshake error: %s", exc)
             await ws.close()
             return None
+
+    def _release_reservation(
+        self, worker_id: str | None, handle: _WorkerHandle | None
+    ) -> None:
+        if (
+            worker_id is not None
+            and handle is not None
+            and self._workers.get(worker_id) is handle
+        ):
+            self._workers.pop(worker_id, None)
+            self.reputation.unregister(worker_id)
 
     # ── stress test ────────────────────────────────────────────────────────
 
@@ -545,8 +597,13 @@ class ZerServer:
             # wait for pong
             raw   = await asyncio.wait_for(handle.ws.recv(), timeout=5.0)
             frame = Frame.from_json(raw)
+            # Decrypt even though the payload is ignored: AAD authenticates
+            # the frame header and ciphertext.
+            self._cipher.decrypt(frame.enc, aad=frame.aad())
             if frame.type != MessageType.STRESS_PONG.value:
                 raise ProtocolError(f"Expected STRESS_PONG, got {frame.type!r}")
+            if frame.id != ping_msg.id:
+                raise ProtocolError("STRESS_PONG id does not match STRESS_PING.")
             return time.monotonic() - t0
 
         result = await self._stress_tester.run(worker_id, ping)
@@ -589,23 +646,43 @@ class ZerServer:
         # validate token (optional — can be disabled for trusted high-throughput deployments)
         if self._validate_frame_tokens:
             try:
-                self.auth.validate(frame.token)
+                claims = self.auth.validate(frame.token)
             except AuthenticationError as exc:
                 logger.warning("Token rejected from '%s': %s", worker_id, exc)
                 return
+            claim_wid = claims.get("worker_id") or claims.get("sub")
+            if claim_wid is not None and claim_wid != worker_id:
+                logger.warning(
+                    "Token for '%s' used on connection '%s'.", claim_wid, worker_id
+                )
+                return
 
-        # decrypt
-        body = json.loads(self._cipher.decrypt(frame.enc))
+        # decrypt authenticated body
+        body = json.loads(self._cipher.decrypt(frame.enc, aad=frame.aad()))
+        if not isinstance(body, dict):
+            logger.warning("Invalid body from '%s'.", worker_id)
+            return
         msg  = Message.from_dict({**body, "id": frame.id, "type": frame.type})
+        if msg.worker_id and msg.worker_id != worker_id:
+            logger.warning(
+                "Worker ID mismatch from '%s': body claims '%s'.",
+                worker_id, msg.worker_id,
+            )
+            return
 
         match msg.type:
             case MessageType.RESULT:
-                self._resolve_pending(msg.id, msg.payload)
+                self._resolve_pending(msg.id, msg.payload, worker_id)
 
             case MessageType.ERROR:
-                future = self._pending.pop(msg.id, None)
-                if future and not future.done():
-                    future.set_exception(RuntimeError(msg.payload.get("error", "Worker error")))
+                entry = self._pending.get(msg.id)
+                if entry and entry[1] == worker_id:
+                    self._pending.pop(msg.id, None)
+                    future = entry[0]
+                    if not future.done():
+                        future.set_exception(
+                            RuntimeError(msg.payload.get("error", "Worker error"))
+                        )
 
             case MessageType.PING:
                 pong = make_message(MessageType.PONG, {}, worker_id=worker_id)
@@ -641,10 +718,13 @@ class ZerServer:
             res_msg = make_message(MessageType.RESULT, result, worker_id=handle.worker_id)
             res_msg.id = msg.id
             await handle.send_frame(self._encode(res_msg, self._make_server_token()))
-        except Exception as exc:
+        except Exception:
+            logger.exception(
+                "Server handler for route '%s' raised an error.", route
+            )
             err_msg = make_message(
                 MessageType.ERROR,
-                {"error": str(exc)},
+                {"error": "Server handler failed."},
                 worker_id=handle.worker_id,
             )
             err_msg.id = msg.id
@@ -662,14 +742,25 @@ class ZerServer:
             raise WorkerNotFound("No active workers available.")
         return active
 
-    def _resolve_pending(self, task_id: str, payload: dict) -> None:
-        future = self._pending.pop(task_id, None)
-        if future and not future.done():
+    def _resolve_pending(self, task_id: str, payload: dict, worker_id: str = "") -> None:
+        entry = self._pending.get(task_id)
+        if entry is None:
+            return
+        future, owner = entry
+        if worker_id and owner != worker_id:
+            logger.warning(
+                "Worker '%s' tried to resolve task '%s' owned by '%s'.",
+                worker_id, task_id, owner,
+            )
+            return
+        self._pending.pop(task_id, None)
+        if not future.done():
             future.set_result(payload)
 
     def _encode(self, msg: Message, token: str) -> Frame:
-        enc = self._cipher.encrypt(msg.to_json())
-        return Frame(id=msg.id, type=msg.type.value, enc=enc, token=token)
+        frame = Frame(id=msg.id, type=msg.type.value, enc="", token=token)
+        frame.enc = self._cipher.encrypt(msg.to_json(), aad=frame.aad())
+        return frame
 
     def _make_server_token(self) -> str:
         """Return a cached server JWT, regenerating only when it's about to expire."""
@@ -678,18 +769,27 @@ class ZerServer:
             return self._cached_token
         try:
             token = self.auth.generate(self._token_type, worker_id="__server__")
-            # Refresh ~60 s before the token's TTL.  JWTValidator default TTL = 3600 s.
+            validator = self.auth.get_validator(self._token_type)
+            ttl = getattr(validator, "_ttl", 3_600)
+            # Refresh ~60 s before the token's TTL.
             self._cached_token     = token
-            self._cached_token_exp = now + 3_540   # 59 minutes
+            self._cached_token_exp = now + max(1, ttl - 60)
             return token
         except Exception:
             return ""
 
-    def _on_worker_disconnect(self, worker_id: str) -> None:
+    def _on_worker_disconnect(
+        self, worker_id: str, handle: _WorkerHandle | None = None
+    ) -> None:
+        if handle is not None and self._workers.get(worker_id) is not handle:
+            return
         self._workers.pop(worker_id, None)
         self.reputation.record_disconnect(worker_id)
-        # fail any pending tasks that were routed to this worker
-        for task_id, future in list(self._pending.items()):
+        # fail pending tasks that belong to this worker only
+        for task_id, (future, owner) in list(self._pending.items()):
+            if owner != worker_id:
+                continue
+            self._pending.pop(task_id, None)
             if not future.done():
                 future.set_exception(WorkerNotFound(f"Worker '{worker_id}' disconnected."))
         logger.info("Worker '%s' removed.", worker_id)
@@ -701,11 +801,16 @@ class ZerServer:
 
     def _default_auth(self) -> AuthManager:
         from .auth import JWTValidator, APIKeyValidator, HMACValidator, BearerValidator
+        if self._auth_secret == self._secret:
+            logger.warning(
+                "auth_secret equals secret; set auth_secret to a different value "
+                "so workers cannot mint tokens."
+            )
         return (
             AuthManager()
-            .add_validator(JWTValidator(secret=self._secret))
+            .add_validator(JWTValidator(secret=self._auth_secret))
             .add_validator(APIKeyValidator())
-            .add_validator(HMACValidator(secret=self._secret))
+            .add_validator(HMACValidator(secret=self._auth_secret))
             .add_validator(BearerValidator())
         )
 

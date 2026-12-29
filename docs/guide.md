@@ -347,6 +347,15 @@ validator = HMACValidator(secret="my-secret-key-at-least-32-bytes+!")
 token = validator.generate(worker_id="w1")
 # each token is unique (timestamp + nonce + HMAC-SHA256 signature)
 # replay protection is built in
+
+worker = ZerWorker(
+    url="ws://localhost:9000",
+    worker_id="w1",
+    secret="...",
+    token=token,
+    token_type=TokenType.HMAC,
+    token_provider=lambda: validator.generate(worker_id="w1"),
+)
 ```
 
 **When to use:** high-security scenarios requiring protection against token interception and replay attacks.
@@ -389,7 +398,7 @@ Every message body is encrypted with **AES-256-GCM** using a unique random nonce
 ```python
 from zernode.crypto import AESCipher, derive_key, cipher_from_passphrase
 
-# Option 1: derive key from passphrase (PBKDF2-HMAC-SHA256, 100k iterations)
+# Option 1: derive key from passphrase (PBKDF2-HMAC-SHA256, 200k iterations)
 key, salt = derive_key("my-passphrase")
 cipher    = AESCipher(key)
 
@@ -965,6 +974,7 @@ server = ZerServer(
 | `host` | str | `"0.0.0.0"` | Bind address |
 | `port` | int | `9000` | Bind port |
 | `secret` | str | — | AES-256 passphrase (≥ 32 bytes) |
+| `auth_secret` | str? | `secret` | Signing secret for default JWT/HMAC validators |
 | `auth_manager` | AuthManager? | JWT | Authentication manager |
 | `balancer` | LoadBalancer? | ROUND_ROBIN | Load balancer |
 | `reputation` | ReputationManager? | default | Reputation manager |
@@ -984,6 +994,7 @@ server = ZerServer(
 | `secret` | str | — | AES-256 passphrase (same as server) |
 | `token` | str | — | Authentication token |
 | `token_type` | TokenType | JWT | Token type |
+| `token_provider` | Callable? | None | Fresh token per frame (needed for HMAC and short JWT TTL) |
 | `reconnect` | bool | `True` | Auto-reconnect on disconnect |
 | `reconnect_delay` | float | `5.0` | Delay before reconnect (seconds) |
 | `ping_interval` | float | `30.0` | Heartbeat interval (seconds) |

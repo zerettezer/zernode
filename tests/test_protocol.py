@@ -42,6 +42,12 @@ class TestMessage:
         assert msg.payload == {}
         assert msg.worker_id == ""
 
+    def test_from_dict_rejects_invalid_types(self):
+        with pytest.raises(ValueError):
+            Message.from_dict({"type": "task", "payload": []})
+        with pytest.raises(ValueError):
+            Message.from_dict({"type": "task", "worker_id": 123})
+
     def test_from_json_roundtrip(self):
         msg  = make_message(MessageType.TASK, {"route": "add", "data": {}}, worker_id="w2")
         msg2 = Message.from_json(msg.to_json())
@@ -72,6 +78,14 @@ class TestFrame:
     def test_invalid_json_raises(self):
         with pytest.raises(Exception):
             Frame.from_json("{not valid json")
+
+    def test_non_object_json_raises(self):
+        with pytest.raises(ValueError):
+            Frame.from_json("[]")
+
+    def test_non_string_fields_raise(self):
+        with pytest.raises(ValueError):
+            Frame.from_json(json.dumps({"id": 1, "type": "ping", "enc": ""}))
 
 
 class TestMakeMessage:

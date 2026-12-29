@@ -10,6 +10,13 @@ from zernode.reputation import ReputationManager, WorkerStats, WorkerStatus
 from zernode.exceptions import ReputationError
 
 
+def test_reputation_error_fields():
+    err = ReputationError("w1", 0.25)
+    assert err.worker_id == "w1"
+    assert err.reputation == 0.25
+    assert "w1" in str(err)
+
+
 # ---------------------------------------------------------------------------
 # WorkerStats unit tests
 # ---------------------------------------------------------------------------
@@ -68,6 +75,16 @@ class TestWorkerStats:
         time.sleep(0.1)
         self.s.record_reconnect()
         assert self.s.uptime_fraction < 1.0
+
+    def test_uptime_fraction_with_future_connected_at(self):
+        self.s.connected_at = time.time() + 10.0
+        assert self.s.uptime_fraction == 1.0
+
+    def test_uptime_fraction_counts_open_offline_period(self):
+        self.s.connected_at = time.time() - 10.0
+        self.s.record_disconnect()
+        self.s._went_offline -= 5.0
+        assert 0.0 < self.s.uptime_fraction < 1.0
 
     def test_to_dict_contains_required_fields(self):
         d = self.s.to_dict()
@@ -196,6 +213,16 @@ class TestReputationManager:
 
     def test_unknown_worker_score_is_zero(self):
         assert self.rm.score("nonexistent") == 0.0
+
+    def test_record_reconnect_accumulates_downtime(self):
+        self.rm.register("w1")
+        stats = self.rm.get("w1")
+        stats.connected_at = time.time() - 10.0
+        self.rm.record_disconnect("w1")
+        stats._went_offline -= 3.0
+        self.rm.record_reconnect("w1")
+        assert stats._went_offline is None
+        assert stats.downtime_total >= 2.9
 
     def test_stress_score_contributes_to_composite(self):
         self.rm.register("w1")

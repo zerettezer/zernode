@@ -75,6 +75,8 @@ class JWTValidator(TokenValidator):
         algorithm: str = "HS256",
         default_ttl: int = 3_600,
     ) -> None:
+        if not algorithm or algorithm.lower() == "none":
+            raise ValueError("JWT algorithm must not be 'none'.")
         self._secret    = secret
         self._algorithm = algorithm
         self._ttl       = default_ttl
@@ -95,7 +97,7 @@ class JWTValidator(TokenValidator):
                 token,
                 self._secret,
                 algorithms=[self._algorithm],
-                options={"verify_exp": True},
+                options={"verify_exp": True, "require": ["exp"]},
             )
         except pyjwt.ExpiredSignatureError:
             raise AuthenticationError("JWT token has expired.")
@@ -135,7 +137,7 @@ class APIKeyValidator(TokenValidator):
         h = self._hash(token)
         if h not in self._hashes:
             raise AuthenticationError("Unknown API key.")
-        return self._hashes[h]
+        return dict(self._hashes[h])
 
     def add_key(self, key: str, meta: dict | None = None) -> None:
         self._register(key, meta or {})
@@ -164,14 +166,16 @@ class HMACValidator(TokenValidator):
     Token format (URL-safe base64 is NOT used here — kept as hex for readability):
         "<worker_id>:<timestamp>:<nonce>:<hmac_hex>"
 
-    The timestamp must be within *max_drift* seconds of server time to
-    prevent replay attacks.
+    The timestamp must be within *max_drift* seconds of server time and
+    every nonce is accepted once, which rejects replayed tokens.
     """
     token_type = TokenType.HMAC
 
     def __init__(self, secret: str, max_drift: int = 30) -> None:
         self._secret    = secret.encode()
         self._max_drift = max_drift
+        # nonce -> expiry unix timestamp
+        self._seen_nonces: dict[str, float] = {}
 
     def generate(self, worker_id: str = "", **_) -> str:
         ts    = str(int(time.time()))
@@ -181,13 +185,17 @@ class HMACValidator(TokenValidator):
 
     def validate(self, token: str, **_) -> dict[str, Any]:
         try:
-            worker_id, ts_str, nonce, given_sig = token.split(":")
+            worker_id, ts_str, nonce, given_sig = token.rsplit(":", 3)
         except ValueError:
             raise AuthenticationError("Malformed HMAC token.")
 
-        # replay / drift check
-        ts = int(ts_str)
-        if abs(time.time() - ts) > self._max_drift:
+        try:
+            ts = int(ts_str)
+        except ValueError:
+            raise AuthenticationError("Malformed HMAC timestamp.")
+
+        now = time.time()
+        if abs(now - ts) > self._max_drift:
             raise AuthenticationError(
                 f"HMAC token timestamp drift exceeds {self._max_drift}s."
             )
@@ -195,6 +203,15 @@ class HMACValidator(TokenValidator):
         expected = self._sign(worker_id, ts_str, nonce)
         if not hmac.compare_digest(expected, given_sig):
             raise AuthenticationError("HMAC signature mismatch.")
+
+        expired_before = now - self._max_drift
+        self._seen_nonces = {
+            n: expiry for n, expiry in self._seen_nonces.items()
+            if expiry >= expired_before
+        }
+        if nonce in self._seen_nonces:
+            raise AuthenticationError("HMAC token replay detected.")
+        self._seen_nonces[nonce] = ts + self._max_drift
 
         return {"worker_id": worker_id, "timestamp": ts, "nonce": nonce}
 
@@ -215,26 +232,31 @@ class BearerValidator(TokenValidator):
     token_type = TokenType.BEARER
 
     def __init__(self) -> None:
-        # token_hex -> {"worker_id": ..., "exp": float | None, ...}
+        # sha256(token) -> {"worker_id": ..., "exp": float | None, ...}
         self._registry: dict[str, dict] = {}
 
     def generate(self, worker_id: str = "", ttl: int | None = None, **meta) -> str:
         token = secrets.token_urlsafe(48)
         exp   = (time.time() + ttl) if (ttl is not None and ttl > 0) else None
-        self._registry[token] = {"worker_id": worker_id, "exp": exp, **meta}
+        self._registry[self._hash(token)] = {"worker_id": worker_id, "exp": exp, **meta}
         return token
 
     def validate(self, token: str, **_) -> dict[str, Any]:
-        info = self._registry.get(token)
+        h = self._hash(token)
+        info = self._registry.get(h)
         if info is None:
             raise AuthenticationError("Unknown bearer token.")
         if info.get("exp") is not None and time.time() > info["exp"]:
-            del self._registry[token]
+            del self._registry[h]
             raise AuthenticationError("Bearer token has expired.")
-        return info
+        return dict(info)
 
     def revoke(self, token: str) -> None:
-        self._registry.pop(token, None)
+        self._registry.pop(self._hash(token), None)
+
+    @staticmethod
+    def _hash(token: str) -> str:
+        return hashlib.sha256(token.encode()).hexdigest()
 
 
 # ---------------------------------------------------------------------------

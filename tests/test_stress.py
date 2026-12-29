@@ -13,6 +13,7 @@ from zernode.benchmarks import (
     cpu_benchmark,
     memory_benchmark,
     stability_benchmark,
+    _percentile,
 )
 from tests.fixtures import (
     make_fast_ping,
@@ -235,6 +236,17 @@ class TestFP32Benchmark:
         bench = fp32_benchmark()
         assert "fp32" in bench.description.lower() or "fp32" in bench.name
 
+    async def test_all_pings_failing_returns_zero(self):
+        async def always_fail() -> float:
+            raise RuntimeError("always fails")
+
+        bench = fp32_benchmark(iterations=3)
+        assert await bench.fn(always_fail) == 0.0
+
+    def test_percentile_helper(self):
+        assert _percentile([], 95) == 0.0
+        assert _percentile([1.0, 2.0, 3.0, 4.0], 50) == pytest.approx(2.5)
+
     async def test_combined_with_gpu_benchmark(self):
         """FP32 + GPU together: both scores appear, composite blends them."""
         benches = [fp32_benchmark(iterations=5), gpu_benchmark(concurrency=4, waves=3)]
@@ -268,6 +280,20 @@ class TestGPUBenchmark:
         r_clean   = await StressTester(cfg).run("clean",  make_fast_ping(0.001))
         r_flaky   = await StressTester(cfg).run("flaky",  make_flaky_ping(fail_rate=0.3))
         assert r_clean.custom_scores["gpu"] > r_flaky.custom_scores["gpu"]
+
+    async def test_mid_throughput_scores_between_zero_and_one(self, monkeypatch):
+        import zernode.benchmarks as benchmarks_module
+        times = iter([0.0, 0.5])
+        monkeypatch.setattr(
+            benchmarks_module.time, "monotonic", lambda: next(times, 0.5)
+        )
+
+        async def ping() -> float:
+            return 0.001
+
+        bench = gpu_benchmark(concurrency=1, waves=1, target_rps=10.0, min_rps=1.0)
+        score = await bench.fn(ping)
+        assert 0.0 < score < 1.0
 
     async def test_parallelism_faster_than_sequential(self):
         """
@@ -313,18 +339,111 @@ class TestCPUBenchmark:
         result = await StressTester(cfg).run("w1", make_fast_ping(0.005))
         assert 0.0 <= result.custom_scores["cpu"] <= 1.0
 
+    async def test_all_pings_failing_scores_zero(self):
+        async def always_fail() -> float:
+            raise RuntimeError("always fails")
+
+        bench = cpu_benchmark(duration_s=0.01)
+        assert await bench.fn(always_fail) == 0.0
+
 
 # ---------------------------------------------------------------------------
 # Memory Benchmark
 # ---------------------------------------------------------------------------
 
 class TestMemoryBenchmark:
+    @staticmethod
+    def _constant_ping(latency_s: float):
+        async def ping() -> float:
+            return latency_s
+        return ping
+
+    @staticmethod
+    def _step_ping(fast_calls: int, fast_s: float, slow_s: float, fail_at: int | None = None):
+        calls = 0
+
+        async def ping() -> float:
+            nonlocal calls
+            index = calls
+            calls += 1
+            if fail_at is not None and index == fail_at:
+                raise RuntimeError("simulated ping error")
+            return fast_s if index < fast_calls else slow_s
+        return ping
+
     async def test_stable_worker_scores_high(self):
         bench  = memory_benchmark(small_iterations=10, medium_iterations=5, large_iterations=3)
         cfg    = fast_config(custom_benchmarks=[bench], custom_weight=1.0)
         result = await StressTester(cfg).run("w-mem-stable", make_fast_ping(0.001))
-        # fast ping should show minimal degradation
-        assert result.custom_scores["memory"] > 0.3
+        # constant latency has ratio 1.0 and no errors
+        assert result.custom_scores["memory"] == pytest.approx(1.0, abs=1e-6)
+
+    async def test_constant_latency_has_no_degradation(self):
+        bench = memory_benchmark(small_iterations=10, medium_iterations=10, large_iterations=10)
+        score = await bench.fn(self._constant_ping(0.01))
+        assert score == pytest.approx(1.0, abs=1e-6)
+
+    async def test_degrading_worker_scores_lower_than_stable(self):
+        bench = memory_benchmark(
+            small_iterations=10, medium_iterations=10, large_iterations=10,
+            degradation_limit=3.0,
+        )
+        stable_ping    = self._constant_ping(0.001)
+        degrading_ping = self._step_ping(fast_calls=20, fast_s=0.001, slow_s=0.005)
+        stable_score    = await bench.fn(stable_ping)
+        degrading_score = await bench.fn(degrading_ping)
+        # 5x slower last tier exceeds degradation_limit=3.0 → score 0.0
+        assert degrading_score == 0.0
+        assert degrading_score < stable_score
+
+    async def test_partial_degradation_scales_linearly(self):
+        bench = memory_benchmark(
+            small_iterations=10, medium_iterations=10, large_iterations=10,
+            degradation_limit=4.0,
+        )
+        ping = self._step_ping(fast_calls=20, fast_s=0.001, slow_s=0.002)
+        # rps ratio = 2.0 → 1 - (2 - 1) / (4 - 1) = 2/3
+        score = await bench.fn(ping)
+        assert score == pytest.approx(2.0 / 3.0, abs=1e-6)
+
+    async def test_errors_reduce_score(self):
+        bench = memory_benchmark(
+            small_iterations=10, medium_iterations=10, large_iterations=10,
+            max_error_rate=0.05,
+        )
+        ping = self._step_ping(
+            fast_calls=30, fast_s=0.001, slow_s=0.001, fail_at=15,
+        )
+        # one error in 30 attempts → error_factor = 1 - (1/30)/0.05 = 1/3
+        score = await bench.fn(ping)
+        assert score == pytest.approx(1.0 / 3.0, abs=1e-4)
+
+    async def test_all_pings_failing_scores_zero(self):
+        async def always_fail() -> float:
+            raise RuntimeError("always fails")
+
+        bench = memory_benchmark(small_iterations=5, medium_iterations=5, large_iterations=5)
+        assert await bench.fn(always_fail) == 0.0
+
+    async def test_empty_last_tier_scores_zero(self):
+        bench = memory_benchmark(small_iterations=5, medium_iterations=5, large_iterations=5)
+        calls = 0
+
+        async def fail_last_tier() -> float:
+            nonlocal calls
+            calls += 1
+            if calls > 10:
+                raise RuntimeError("last tier fails")
+            return 0.001
+
+        assert await bench.fn(fail_last_tier) == 0.0
+
+    async def test_zero_iteration_config_scores_zero(self):
+        async def ping() -> float:
+            return 0.001
+
+        bench = memory_benchmark(small_iterations=0, medium_iterations=5, large_iterations=5)
+        assert await bench.fn(ping) == 0.0
 
     async def test_score_in_range(self):
         bench  = memory_benchmark(small_iterations=5, medium_iterations=3, large_iterations=2)
@@ -333,6 +452,29 @@ class TestMemoryBenchmark:
             result = await StressTester(cfg).run("w1", ping)
             sc = result.custom_scores["memory"]
             assert 0.0 <= sc <= 1.0
+
+    async def test_zero_max_error_rate_paths(self):
+        clean_bench = memory_benchmark(
+            small_iterations=2, medium_iterations=2, large_iterations=2,
+            max_error_rate=0.0,
+        )
+        assert await clean_bench.fn(self._constant_ping(0.001)) == pytest.approx(1.0)
+
+        failing_ping = self._step_ping(
+            fast_calls=6, fast_s=0.001, slow_s=0.001, fail_at=2,
+        )
+        assert await clean_bench.fn(failing_ping) == 0.0
+
+    async def test_error_rate_above_limit_scores_zero(self):
+        bench = memory_benchmark(
+            small_iterations=2, medium_iterations=2, large_iterations=2,
+            max_error_rate=0.05,
+        )
+        ping = self._step_ping(
+            fast_calls=6, fast_s=0.001, slow_s=0.001, fail_at=2,
+        )
+        # one error in six attempts → error_rate 16.7% > max_error_rate 5%
+        assert await bench.fn(ping) == 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -358,6 +500,10 @@ class TestStabilityBenchmark:
         cfg    = fast_config(custom_benchmarks=[bench], custom_weight=1.0)
         result = await StressTester(cfg).run("w1", make_fast_ping())
         assert 0.0 <= result.custom_scores["stability"] <= 1.0
+
+    async def test_zero_duration_returns_zero(self):
+        bench = stability_benchmark(duration_s=0.0)
+        assert await bench.fn(make_fast_ping()) == 0.0
 
 
 # ---------------------------------------------------------------------------

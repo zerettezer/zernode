@@ -136,11 +136,19 @@ auth = (
 server = ZerServer(secret="...", auth_manager=auth)
 ```
 
+The default validators sign JWTs and HMAC tokens with `auth_secret`.
+Set `auth_secret` to a different value from `secret` so workers that know
+the encryption passphrase cannot mint tokens:
+
+```python
+server = ZerServer(secret="...", auth_secret="separate-signing-secret-32b")
+```
+
 | Type | How |
 |------|-----|
 | **JWT** | `JWTValidator(secret).generate(worker_id="w1")` |
 | **API Key** | `APIKeyValidator().generate(worker_id="w1")` |
-| **HMAC** | `HMACValidator(secret).generate(worker_id="w1")` |
+| **HMAC** | `HMACValidator(secret).generate(worker_id="w1")` with `token_provider` on the worker |
 | **Bearer** | `BearerValidator().generate(worker_id="w1", ttl=300)` |
 
 ---
@@ -300,7 +308,7 @@ pt = cipher.decrypt(ct)   # any tampering → EncryptionError
 
 - **AES-256-GCM** — authenticated encryption; tamper-detection built in
 - **Random 96-bit nonce** per call — same plaintext → different ciphertext every time
-- **PBKDF2-HMAC-SHA256** key derivation (100 000 iterations)
+- **PBKDF2-HMAC-SHA256** key derivation (200 000 iterations)
 
 ---
 

@@ -124,6 +124,23 @@ class TestWeighted:
         lb.remove_weight("w1")
         assert "w1" not in lb._weights
 
+    def test_zero_total_weight_falls_back_to_random(self):
+        lb = LoadBalancer(BalancingStrategy.WEIGHTED, weights={"a": 0.0, "b": 0.0})
+        ws = make_workers(("a", 0, 0.0), ("b", 0, 0.0))
+        assert lb.select(ws) in ("a", "b")
+
+    def test_weighted_rounding_fallback_returns_last(self, monkeypatch):
+        monkeypatch.setattr(random, "uniform", lambda a, b: b + 1.0)
+        lb = LoadBalancer(BalancingStrategy.WEIGHTED, weights={"a": 1.0, "b": 1.0})
+        ws = make_workers(("a", 0, 0.0), ("b", 0, 0.0))
+        assert lb.select(ws) == "b"
+
+    def test_reputation_rounding_fallback_returns_last(self, monkeypatch):
+        monkeypatch.setattr(random, "uniform", lambda a, b: b + 1.0)
+        lb = LoadBalancer(BalancingStrategy.REPUTATION, score_fn=lambda wid: 1.0)
+        ws = make_workers(("a", 0, 0.0), ("b", 0, 0.0))
+        assert lb.select(ws) == "b"
+
 
 class TestReputation:
     def test_higher_score_wins_most(self):

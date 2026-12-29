@@ -76,35 +76,49 @@ class AESCipher:
         self._aesgcm = AESGCM(key)
 
     # ------------------------------------------------------------------
-    def encrypt(self, plaintext: str | bytes) -> str:
+    @staticmethod
+    def _aad_bytes(aad: str | bytes | None) -> bytes | None:
+        if aad is None:
+            return None
+        if isinstance(aad, str):
+            return aad.encode()
+        return bytes(aad)
+
+    # ------------------------------------------------------------------
+    def encrypt(self, plaintext: str | bytes, aad: str | bytes | None = None) -> str:
         """
         Encrypt *plaintext* and return a single base64 string:
             base64(nonce + ciphertext_with_embedded_tag)
 
         GCM automatically appends the 16-byte auth tag to the ciphertext.
+        *aad* is authenticated but not encrypted. Pass the frame header here
+        so tampering with routing fields breaks decryption.
         """
         if isinstance(plaintext, str):
             plaintext = plaintext.encode()
         nonce = os.urandom(_NONCE_SIZE)
         try:
-            ct = self._aesgcm.encrypt(nonce, plaintext, None)  # ct includes tag
+            ct = self._aesgcm.encrypt(
+                nonce, plaintext, self._aad_bytes(aad)
+            )  # ct includes tag
         except Exception as exc:
             raise EncryptionError(f"Encryption failed: {exc}") from exc
         blob = nonce + ct
         return base64.b64encode(blob).decode()
 
     # ------------------------------------------------------------------
-    def decrypt(self, enc_b64: str) -> str:
+    def decrypt(self, enc_b64: str, aad: str | bytes | None = None) -> str:
         """
         Decrypt a base64 blob produced by :meth:`encrypt`.
         Returns the plaintext as a string.
         Raises :exc:`EncryptionError` on any failure (wrong key, tampered data…).
+        The *aad* value must match the value used during encryption.
         """
         try:
-            blob = base64.b64decode(enc_b64)
+            blob = base64.b64decode(enc_b64, validate=True)
             nonce = blob[:_NONCE_SIZE]
             ct    = blob[_NONCE_SIZE:]
-            plain = self._aesgcm.decrypt(nonce, ct, None)
+            plain = self._aesgcm.decrypt(nonce, ct, self._aad_bytes(aad))
             return plain.decode()
         except Exception as exc:
             raise EncryptionError(f"Decryption failed: {exc}") from exc

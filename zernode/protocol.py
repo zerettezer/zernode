@@ -92,11 +92,17 @@ class Message:
 
     @classmethod
     def from_dict(cls, d: dict) -> "Message":
+        payload = d.get("payload", {})
+        if not isinstance(payload, dict):
+            raise ValueError("Message payload must be a JSON object.")
+        worker_id = d.get("worker_id", "")
+        if not isinstance(worker_id, str):
+            raise ValueError("Message worker_id must be a string.")
         return cls(
             id=d.get("id", str(uuid.uuid4())),
             type=MessageType(d["type"]),
-            payload=d.get("payload", {}),
-            worker_id=d.get("worker_id", ""),
+            payload=payload,
+            worker_id=worker_id,
             timestamp=d.get("timestamp", time.time()),
         )
 
@@ -113,6 +119,14 @@ class Frame:
     enc: str          # base64 AES-256-GCM ciphertext (includes nonce+tag)
     token: str = ""
 
+    def aad(self) -> bytes:
+        """Authenticated header bytes bound to the encrypted body."""
+        return json.dumps(
+            [self.id, self.type],
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode()
+
     def to_json(self) -> str:
         return json.dumps({
             "id":    self.id,
@@ -124,11 +138,19 @@ class Frame:
     @classmethod
     def from_json(cls, raw: str) -> "Frame":
         d = json.loads(raw)
+        if not isinstance(d, dict):
+            raise ValueError("Frame must be a JSON object.")
+        frame_id = d["id"]
+        frame_type = d["type"]
+        enc = d["enc"]
+        token = d.get("token", "")
+        if not all(isinstance(v, str) for v in (frame_id, frame_type, enc, token)):
+            raise ValueError("Frame fields must be strings.")
         return cls(
-            id=d["id"],
-            type=d["type"],
-            enc=d["enc"],
-            token=d.get("token", ""),
+            id=frame_id,
+            type=frame_type,
+            enc=enc,
+            token=token,
         )
 
 

@@ -30,6 +30,17 @@ Public API
 from __future__ import annotations
 
 import asyncio
+import sys
+
+# asyncio.TaskGroup is only available on Python 3.11+. Fall back to the
+# `taskgroup` backport (pip install taskgroup) on older interpreters so the
+# worker also runs on 3.10.
+if sys.version_info < (3, 11):  # pragma: no cover
+    try:
+        from taskgroup import TaskGroup as _TaskGroup  # type: ignore[import-not-found]
+        asyncio.TaskGroup = _TaskGroup  # type: ignore[attr-defined]
+    except ImportError:
+        pass
 import json
 import logging
 import time
@@ -62,6 +73,9 @@ class ZerWorker:
         Authentication token (JWT / API key / HMAC / Bearer).
     token_type : TokenType
         Type of the provided token (default JWT).
+    token_provider : Callable[[], str] | None
+        Optional callable that returns a fresh token per frame. Use it for
+        HMAC and short-lived JWT tokens. Defaults to the static *token*.
     reconnect : bool
         Automatically reconnect on disconnect (default True).
     reconnect_delay : float
@@ -79,6 +93,7 @@ class ZerWorker:
         secret: str,
         token: str,
         token_type: TokenType = TokenType.JWT,
+        token_provider: Callable[[], str] | None = None,
         reconnect: bool = True,
         reconnect_delay: float = 3.0,
         max_reconnects: int = 0,
@@ -89,6 +104,7 @@ class ZerWorker:
         self.worker_id       = worker_id
         self._token          = token
         self._token_type     = token_type
+        self._token_provider = token_provider
         self.reconnect       = reconnect
         self.reconnect_delay = reconnect_delay
         self.max_reconnects  = max_reconnects
@@ -200,10 +216,11 @@ class ZerWorker:
 
         raw = await asyncio.wait_for(ws.recv(), timeout=15.0)
         resp = Frame.from_json(raw)
-        body = json.loads(self._cipher.decrypt(resp.enc))
+        body = json.loads(self._cipher.decrypt(resp.enc, aad=resp.aad()))
 
         if resp.type == MessageType.AUTH_FAIL.value:
-            raise AuthenticationError(body.get("reason", "Auth failed"))
+            reason = body.get("payload", {}).get("reason", "Auth failed")
+            raise AuthenticationError(reason)
         if resp.type != MessageType.AUTH_OK.value:
             raise ProtocolError(f"Expected AUTH_OK, got {resp.type!r}")
 
@@ -223,6 +240,7 @@ class ZerWorker:
         # wait for STRESS_START
         raw  = await asyncio.wait_for(ws.recv(), timeout=30.0)
         frame = Frame.from_json(raw)
+        self._cipher.decrypt(frame.enc, aad=frame.aad())
         if frame.type != MessageType.STRESS_START.value:
             raise ProtocolError(f"Expected STRESS_START, got {frame.type!r}")
         logger.debug("Stress test started.")
@@ -231,6 +249,10 @@ class ZerWorker:
         while True:
             raw   = await asyncio.wait_for(ws.recv(), timeout=60.0)
             frame = Frame.from_json(raw)
+            body  = json.loads(self._cipher.decrypt(frame.enc, aad=frame.aad()))
+            payload = body.get("payload", {}) if isinstance(body, dict) else {}
+            if not isinstance(payload, dict):
+                payload = {}
 
             if frame.type == MessageType.STRESS_PING.value:
                 pong = make_message(
@@ -242,20 +264,18 @@ class ZerWorker:
                 await ws.send(self._encode(pong).to_json())
 
             elif frame.type == MessageType.STRESS_PASSED.value:
-                body = json.loads(self._cipher.decrypt(frame.enc))
                 logger.info(
                     "Stress test PASSED (score=%.2f). Worker is now ACTIVE.",
-                    body.get("composite_score", 0),
+                    payload.get("composite_score", 0),
                 )
                 return
 
             elif frame.type == MessageType.STRESS_FAILED.value:
-                body = json.loads(self._cipher.decrypt(frame.enc))
                 raise StressTestFailed(
                     worker_id=self.worker_id,
-                    score=body.get("composite_score", 0),
-                    threshold=body.get("details", {}).get("pass_threshold", 0),
-                    details=body,
+                    score=payload.get("composite_score", 0),
+                    threshold=payload.get("details", {}).get("pass_threshold", 0),
+                    details=payload,
                 )
             else:
                 logger.debug("Unexpected frame type during stress test: %s", frame.type)
@@ -273,8 +293,16 @@ class ZerWorker:
 
     async def _handle_frame(self, ws: ClientConnection, raw: str) -> None:
         frame = Frame.from_json(raw)
-        body  = json.loads(self._cipher.decrypt(frame.enc))
+        body  = json.loads(self._cipher.decrypt(frame.enc, aad=frame.aad()))
+        if not isinstance(body, dict):
+            raise ProtocolError("Message body must be a JSON object.")
         msg   = Message.from_dict({**body, "id": frame.id, "type": frame.type})
+        if msg.worker_id and msg.worker_id != self.worker_id:
+            logger.warning(
+                "Ignoring message addressed to '%s' on worker '%s'.",
+                msg.worker_id, self.worker_id,
+            )
+            return
 
         match msg.type:
             case MessageType.TASK | MessageType.TASK_ACK:
@@ -343,7 +371,13 @@ class ZerWorker:
 
     # ── encoding ───────────────────────────────────────────────────────────
 
+    def _current_token(self) -> str:
+        if self._token_provider is not None:
+            return self._token_provider()
+        return self._token
+
     def _encode(self, msg: Message) -> Frame:
-        enc = self._cipher.encrypt(msg.to_json())
-        return Frame(id=msg.id, type=msg.type.value, enc=enc, token=self._token)
+        frame = Frame(id=msg.id, type=msg.type.value, enc="", token=self._current_token())
+        frame.enc = self._cipher.encrypt(msg.to_json(), aad=frame.aad())
+        return frame
 

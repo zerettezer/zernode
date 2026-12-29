@@ -293,68 +293,98 @@ def memory_benchmark(
     medium_iterations: int = 20,
     large_iterations:  int = 10,
     degradation_limit: float = 3.0,
+    max_error_rate:    float = 0.05,
 ) -> CustomBenchmark:
     """
-    Payload-sensitivity / memory benchmark.
+    Sustained-throughput degradation benchmark (memory/payload profile).
 
-    Runs pings in three consecutive batches: small, medium, large (simulated
-    by rapid sequential bursts).  Measures how much throughput **degrades**
-    as "payload size" increases.  A worker with large memory or fast I/O
-    shows minimal degradation.
+    Runs pings in three consecutive batches: small, medium, large.  This
+    benchmark does not send different payload sizes; it measures how much
+    the reported round-trip latency degrades across the three batches.
+    A healthy worker keeps the same throughput in the first and last batch.
 
-    This benchmark uses the ping_fn directly (no actual large payloads are
-    sent — the degradation is simulated by the ratio of batch RPS between
-    tiers, which is correlated with event-loop back-pressure).
+    Tier throughput is successful pings divided by the sum of reported
+    round-trip latencies. Wall-clock time is the fallback when a ping
+    reports zero latency.
 
     Scoring
     -------
     degradation_ratio = rps_small / rps_large
-    score = 1.0 if ratio ≤ 1.0 (no degradation)
-    score = 0.0 if ratio ≥ degradation_limit
+    degradation_score = 1.0 if ratio ≤ 1.0 (no degradation)
+    degradation_score = 0.0 if ratio ≥ degradation_limit
+    error_factor      = 1.0 with no errors, 0.0 at max_error_rate
+    score             = degradation_score * error_factor
 
     Parameters
     ----------
     small_iterations / medium_iterations / large_iterations : int
         Number of pings per tier.
     degradation_limit : float
-        RPS ratio at which score = 0 (default 3.0).
+        Throughput ratio at which degradation_score = 0 (default 3.0).
+    max_error_rate : float
+        Error fraction at which error_factor = 0 (default 0.05).
     """
     async def _fn(ping_fn: PingCallable) -> float:
-        scores = []
+        counts = (small_iterations, medium_iterations, large_iterations)
+        if any(n <= 0 for n in counts):
+            return 0.0
 
-        for n in (small_iterations, medium_iterations, large_iterations):
+        tier_rps: list[float] = []
+        total_ok = 0
+        total_errors = 0
+
+        for n in counts:
+            latencies: list[float] = []
+            errors = 0
             t0 = time.monotonic()
-            ok = 0
             for _ in range(n):
                 try:
-                    await ping_fn()
-                    ok += 1
+                    latency = await ping_fn()
+                    latencies.append(max(float(latency), 0.0))
                 except Exception:
-                    pass
+                    errors += 1
             elapsed = time.monotonic() - t0
-            scores.append(ok / max(elapsed, 1e-9))
+            ok = len(latencies)
+            total_ok += ok
+            total_errors += errors
 
-        if len(scores) < 2 or scores[0] == 0:
+            latency_sum = sum(latencies)
+            duration = latency_sum if latency_sum > 0 else elapsed
+            tier_rps.append(ok / max(duration, 1e-9))
+
+        total_attempted = sum(counts)
+        if total_ok == 0 or total_attempted == 0:
             return 0.0
-
-        rps_first = scores[0]
-        rps_last  = scores[-1]
+        if tier_rps[0] <= 0 or tier_rps[-1] <= 0:
+            return 0.0
 
         # degradation ratio: how many times faster the first tier is vs the last
-        ratio = rps_first / max(rps_last, 1e-9)
+        ratio = tier_rps[0] / max(tier_rps[-1], 1e-9)
         if ratio <= 1.0:
-            return 1.0
-        if ratio >= degradation_limit:
-            return 0.0
-        return 1.0 - (ratio - 1.0) / (degradation_limit - 1.0)
+            degradation_score = 1.0
+        elif degradation_limit <= 1.0 or ratio >= degradation_limit:
+            degradation_score = 0.0
+        else:
+            degradation_score = 1.0 - (ratio - 1.0) / (degradation_limit - 1.0)
+
+        error_rate = total_errors / total_attempted
+        if max_error_rate <= 0:
+            error_factor = 1.0 if total_errors == 0 else 0.0
+        elif error_rate >= max_error_rate:
+            error_factor = 0.0
+        else:
+            error_factor = 1.0 - error_rate / max_error_rate
+
+        return max(0.0, min(1.0, degradation_score * error_factor))
 
     return CustomBenchmark(
         name        = "memory",
         fn          = _fn,
         weight      = 1.0,
         description = (
-            f"Memory/payload benchmark: small={small_iterations}, "
-            f"medium={medium_iterations}, large={large_iterations} iterations"
+            f"Memory/payload degradation benchmark: small={small_iterations}, "
+            f"medium={medium_iterations}, large={large_iterations} iterations, "
+            f"degradation_limit={degradation_limit}, max_error_rate={max_error_rate}"
         ),
     )
 
